@@ -110,6 +110,10 @@ type EngineDriver struct {
 	lastEM EngineMetrics
 	emSeq  uint64
 	emSeen bool
+	// prompt accumulates the driver's step records only when no engine
+	// publication supplies the counts.
+	prompt         PromptCounters
+	pendingLookups map[engine.BatchID]PrefixLookup
 
 	Clock   int64
 	Horizon int64
@@ -277,6 +281,11 @@ type stagedBatch struct {
 func NewEngineDriver(eng engine.Engine, cfg EngineDriverConfig) *EngineDriver {
 	d := &EngineDriver{eng: eng, cfg: cfg, Horizon: cfg.Horizon, Metrics: NewMetrics(),
 		reqs: map[string]*driverReq{}}
+	_, native := eng.(publishedCounter)
+	if !cfg.ScrapeEngineMetrics && !native {
+		d.prompt.Available = true
+		d.pendingLookups = make(map[engine.BatchID]PrefixLookup)
+	}
 	// The engine states the admission queue in its plan; an engine that states none, or one with
 	// no servers, has requests wait only their delay.
 	if p, ok := eng.(engine.Planned); ok {
@@ -1091,6 +1100,13 @@ func (d *EngineDriver) admit(b engine.Batch, now, start int64) {
 					hits = o.CachedTokensBySource(s.ID)
 				}
 				d.Metrics.recordPrefixLookup(r.req, PrefixLookup{QueryTokens: r.req.InputLen(), Hits: hits})
+				if d.prompt.Available {
+					// Publish at step end, even if the request times out in the meantime.
+					l := d.pendingLookups[b.ID]
+					l.QueryTokens += int64(s.PromptLen)
+					l.Hits.Add(hits)
+					d.pendingLookups[b.ID] = l
+				}
 			}
 		}
 	}
@@ -1165,6 +1181,9 @@ func (d *EngineDriver) apply(b engine.Batch, res engine.Result, end int64) {
 		for _, id := range res.FirstTokens {
 			firsts[id] = true
 		}
+	}
+	if d.prompt.Available {
+		d.recordPromptStep(b, firsts)
 	}
 	ids := res.EmittedOrder
 	if !emittedOrderNames(ids, res.Emitted) {
@@ -1684,7 +1703,7 @@ func (d *EngineDriver) engineGaugesAt(t int64) EngineMetrics {
 			x, _ := m.Value(name)
 			return x
 		}
-		em := EngineMetrics{PublishedAt: m.At, Waiting: int(v("num_requests_waiting")),
+		em := EngineMetrics{PublishedAt: m.At, Waiting: int(v("num_requests_waiting")), Prompt: scrapedPromptCounters(m),
 			Running: int(v("num_requests_running")), KVUsage: v("kv_cache_usage_perc"),
 			Preemptions: int64(v("num_preemptions"))}
 		if f, ok := m.Family("lora_requests_info"); ok && len(f.Samples) == 1 {
@@ -1700,7 +1719,11 @@ func (d *EngineDriver) engineGaugesAt(t int64) EngineMetrics {
 	if s.KVBlocksTotal > 0 {
 		usage = float64(s.KVBlocksUsed) / float64(s.KVBlocksTotal)
 	}
-	return EngineMetrics{PublishedAt: t, Waiting: s.Waiting, Running: s.Running, KVUsage: usage,
+	prompt := d.prompt
+	if q, ok := d.eng.(publishedCounter); ok {
+		prompt = readPromptCounters(q.PublishedCounter)
+	}
+	return EngineMetrics{PublishedAt: t, Waiting: s.Waiting, Running: s.Running, KVUsage: usage, Prompt: prompt,
 		Preemptions: d.Metrics.PreemptionCount}
 }
 

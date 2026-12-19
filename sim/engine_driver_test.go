@@ -813,13 +813,106 @@ func TestEngineDriver_WatchdogAllowsLongChunkedPrefill(t *testing.T) {
 // and the running count.
 type scriptedMetrics struct {
 	engine.Engine
-	at      engine.Time
-	running float64
+	families []engine.Family
+	at       engine.Time
+	running  float64
 }
 
 func (s *scriptedMetrics) Metrics(engine.Time) engine.Metrics {
-	return engine.Metrics{At: s.at, Families: []engine.Family{{Name: "num_requests_running", Kind: engine.Gauge,
-		Samples: []engine.Sample{{Value: s.running}}}}}
+	return engine.Metrics{At: s.at, Families: append(s.families, engine.Family{Name: "num_requests_running", Kind: engine.Gauge,
+		Samples: []engine.Sample{{Value: s.running}}})}
+}
+
+// The admission and first output fall in different steps. A scrape in the
+// middle of either step still sees only the preceding step's counts.
+func TestEngineMetricsAt_PromptCountersFollowTheCompletedStep(t *testing.T) {
+	fifo, err := enginetest.NewFIFO(enginetest.FIFOConfig{MaxRunning: 1, TokenBudget: 16, StepBaseUs: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &tieredLookupEngine{&lookupEngine{Engine: fifo, waiting: map[string]bool{}, seen: map[string]int{}}}
+	d := NewEngineDriver(eng, EngineDriverConfig{Horizon: 1 << 40})
+	d.InjectArrival(&Request{ID: "resumed", InputTokens: tokens(32), OutputTokens: tokens(4), Phase: PhaseWarmup})
+	d.InjectArrival(&Request{ID: "skipped", InputTokens: tokens(8), OutputTokens: tokens(1), ArrivalTime: 1000})
+	check := func(at int64, want PromptCounters) {
+		t.Helper()
+		for d.HasPendingEvents() && d.PeekNextEventTime() <= at {
+			d.ProcessNextEvent()
+		}
+		if got := d.EngineMetricsAt(at).Prompt; got != want {
+			t.Errorf("at %d: got %+v, want %+v", at, got, want)
+		}
+	}
+	want := PromptCounters{Available: true}
+	check(50, want)
+	want.PrefixCacheQueries, want.PrefixCacheHits = 32, 2
+	want.CachedBySource = metrics.CacheHits{Device: 2, Host: 1, Disk: 3, P2P: 2, ExternalUnspecified: 4}
+	check(150, want)
+	want.LocalCompute, want.LocalCacheHit, want.ExternalKVTransfer, want.Cached = 20, 2, 10, 12
+	check(200, want)
+	check(900, want)       // readmission after preemption adds no lookup or prefill
+	want.LocalCompute += 8 // a request without a lookup still has a prompt
+	check(1200, want)
+	if eng.resumes != 1 {
+		t.Fatalf("expected a resumption, got %d", eng.resumes)
+	}
+}
+
+// A deadline during the first batch cancels the output but not the lookup
+// the engine already made for the batch.
+func TestEngineMetricsAt_PromptLookupOutlivesTimeout(t *testing.T) {
+	fifo, err := enginetest.NewFIFO(enginetest.FIFOConfig{MaxRunning: 1, TokenBudget: 16, StepBaseUs: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &lookupEngine{Engine: fifo, waiting: map[string]bool{}, seen: map[string]int{}}
+	d := NewEngineDriver(eng, EngineDriverConfig{Horizon: 1000})
+	d.InjectArrival(&Request{ID: "timeout", InputTokens: tokens(32), OutputTokens: tokens(2), Deadline: 50})
+	d.Run()
+	want := PromptCounters{Available: true, PrefixCacheQueries: 32, PrefixCacheHits: 8, CachedBySource: metrics.CacheHits{Device: 8}}
+	if got := d.EngineMetricsAt(100).Prompt; d.Metrics.TimedOutRequests != 1 || got != want {
+		t.Fatalf("timed out %d, got %+v, want one timeout and %+v", d.Metrics.TimedOutRequests, got, want)
+	}
+}
+
+// The family name drops _total. A DP group can publish several samples
+// with the same source, and a counter alone can change at one instant.
+func TestEngineMetricsAt_PromptCountersFromPublishedFamilies(t *testing.T) {
+	fifo, err := enginetest.NewFIFO(enginetest.FIFOConfig{MaxRunning: 1, TokenBudget: 64, StepBaseUs: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &scriptedMetrics{Engine: fifo, at: 300}
+	d := NewEngineDriver(eng, EngineDriverConfig{Horizon: 1e6, ScrapeEngineMetrics: true})
+	before := d.EngineMetricsAt(500)
+	if before.Prompt.Available {
+		t.Fatal("a scrape without prompt families published counters")
+	}
+	sample := func(rank, source string, count float64) engine.Sample {
+		return engine.Sample{Labels: map[string]string{"engine": rank, "source": source}, Value: count}
+	}
+	eng.families = []engine.Family{
+		{Name: "vllm:prompt_tokens_by_source", Samples: []engine.Sample{
+			sample("0", "local_compute", 3), sample("1", "external_kv_transfer", 4),
+			sample("1", "local_compute", 5), sample("0", "local_cache_hit", 2)}},
+		{Name: "vllm:prompt_tokens_cached", Samples: []engine.Sample{{Value: 6}}},
+		{Name: "vllm:prefix_cache_queries", Samples: []engine.Sample{{Value: 16}, {Value: 8}}},
+		{Name: "vllm:prefix_cache_hits", Samples: []engine.Sample{{Value: 7}}},
+		{Name: "vllm:prompt_tokens_cached_by_source", Samples: []engine.Sample{
+			sample("1", "p2p", 4), sample("0", "device", 7), sample("0", "host", 3)}},
+	}
+	a := d.EngineMetricsAt(500)
+	want := PromptCounters{Available: true, PrefixCacheQueries: 24, PrefixCacheHits: 7,
+		LocalCompute: 8, LocalCacheHit: 2, ExternalKVTransfer: 4, Cached: 6,
+		CachedBySource: metrics.CacheHits{Device: 7, Host: 3, P2P: 4}}
+	if a.Prompt != want || a.PublishedAt != 300 || a.Seq <= before.Seq {
+		t.Fatalf("prompt counters %+v at %d, seq %d, want %+v at 300 after seq %d", a.Prompt, a.PublishedAt, a.Seq, want, before.Seq)
+	}
+	eng.families[0].Samples[0].Value++
+	b := d.EngineMetricsAt(500)
+	if b.Prompt.LocalCompute != 9 || b.Seq != a.Seq+1 || d.EngineMetricsAt(501).Seq != b.Seq {
+		t.Fatalf("counter-only change and repeat at one publication time: seq %d -> %d, compute %d", a.Seq, b.Seq, b.Prompt.LocalCompute)
+	}
 }
 
 // An engine can publish twice at one simulated instant. The driver numbers each distinct state

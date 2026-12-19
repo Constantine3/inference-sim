@@ -93,6 +93,17 @@ func TestPush_ClientFirstTokenIsTheDecodeEnginesAfterTheTransfer(t *testing.T) {
 	}
 }
 
+// Only the decode leg emits the first token, but the prefill leg did the work.
+func TestPush_PromptComputeIsPublishedByPrefillOnly(t *testing.T) {
+	cs := runPush(t, newPushFixture(1, 1, 1000, 1000), pushRequests(3, 64, 4))
+	for i, want := range []int64{3 * 64, 0} {
+		got := cs.Instances()[i].EngineMetricsAt(cs.Clock()).Prompt
+		if !got.Available || got.LocalCompute != want {
+			t.Errorf("instance %d: got %+v, want %d computed tokens", i, got, want)
+		}
+	}
+}
+
 // The handshake, DONE and WRITEs travel the peer network and the link arbiter: four messages a
 // request (ROUTE, ROUTE_REPLY, METADATA, DONE), each delayed by the stated latency, and the WRITEs
 // are admitted to the arbiter.
